@@ -1,4 +1,4 @@
-const CACHE_NAME = "beatbridge-dj-pwa-v2";
+const CACHE_NAME = "beatbridge-dj-pwa-v3";
 const APP_SHELL_URLS = [
   "./",
   "./manifest.webmanifest",
@@ -43,7 +43,7 @@ self.addEventListener("fetch", (event) => {
   // Network-first for HTML navigations so updates appear immediately, falling back to cache offline
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-store" })
         .then((response) => {
           if (response && response.status === 200) {
             const copy = response.clone();

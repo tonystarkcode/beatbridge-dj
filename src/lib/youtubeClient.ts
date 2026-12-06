@@ -11,15 +11,50 @@ export interface YouTubeTrackMeta {
   channel: string;
   thumbnail: string;
   durationSec?: number;
+  viewCountText?: string;
+  publishedTimeText?: string;
+  isVerified?: boolean;
 }
 
-const ENV_API_KEY = (process.env.NEXT_PUBLIC_YOUTUBE_API_KEY || "").trim();
+function formatCompactViews(rawViews: string | number | undefined): string | undefined {
+  const n = typeof rawViews === "string" ? Number(rawViews) : rawViews;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return undefined;
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, "")}B views`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M views`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K views`;
+  return `${n} views`;
+}
+
+function formatRelativePublishedAt(isoDate: string | undefined): string | undefined {
+  if (!isoDate) return undefined;
+  const ts = Date.parse(isoDate);
+  if (!Number.isFinite(ts)) return undefined;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const units: Array<[number, string]> = [
+    [31_536_000, "year"],
+    [2_592_000, "month"],
+    [604_800, "week"],
+    [86_400, "day"],
+    [3_600, "hour"],
+    [60, "minute"],
+  ];
+  for (const [secs, label] of units) {
+    const count = Math.floor(diffSec / secs);
+    if (count >= 1) return `${count} ${label}${count > 1 ? "s" : ""} ago`;
+  }
+  return "Just now";
+}
 
 const PIPED_INSTANCES = [
   "https://pipedapi.kavin.rocks",
   "https://pipedapi.adminforge.de",
-  "https://api.piped.private.coffee",
 ];
+
+function isLocalDesktopBackend(): boolean {
+  if (typeof window === "undefined") return false;
+  const h = window.location.hostname;
+  return h === "127.0.0.1" || h === "localhost";
+}
 
 function decodeHtmlEntities(str: string): string {
   return str
@@ -30,13 +65,35 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&gt;/g, ">");
 }
 
-export function resolveEffectiveApiKey(userApiKey: string): string {
-  return userApiKey.trim() || ENV_API_KEY;
+/**
+ * Tries local BeatBridgeDJ.exe backend /api/youtube/suggest first,
+ * falling back to browser JSONP Google Suggest.
+ */
+export async function fetchYouTubeSuggestionsClient(
+  query: string
+): Promise<string[]> {
+  if (typeof window === "undefined" || query.trim().length < 2) return [];
+
+  if (isLocalDesktopBackend()) {
+    try {
+      const localRes = await fetch(
+        `/api/youtube/suggest?q=${encodeURIComponent(query.trim())}`,
+        { signal: AbortSignal.timeout(2000) }
+      );
+      if (localRes.ok) {
+        const data = (await localRes.json()) as { suggestions?: string[] };
+        if (Array.isArray(data.suggestions) && data.suggestions.length > 0) {
+          return data.suggestions;
+        }
+      }
+    } catch {
+      // Fall back to JSONP
+    }
+  }
+
+  return fetchYouTubeSuggestionsJsonp(query);
 }
 
-/**
- * YouTube autocomplete suggestions directly from Chrome via JSONP (0 API key required).
- */
 export function fetchYouTubeSuggestionsJsonp(
   query: string,
   timeoutMs = 3000
@@ -116,9 +173,6 @@ export function fetchYouTubeSuggestionsJsonp(
   });
 }
 
-/**
- * Resolves single YouTube video metadata in browser via noembed (CORS) with thumbnail fallback.
- */
 export async function fetchOembedClient(
   videoId: string
 ): Promise<YouTubeTrackMeta> {
@@ -129,6 +183,35 @@ export async function fetchOembedClient(
     channel: "YouTube",
     thumbnail: getYouTubeThumbnail(videoId),
   };
+
+  if (isLocalDesktopBackend()) {
+    try {
+      const localRes = await fetch(
+        `/api/youtube/oembed?url=${encodeURIComponent(videoId)}`,
+        { signal: AbortSignal.timeout(3500) }
+      );
+      if (localRes.ok) {
+        const data = (await localRes.json()) as {
+          videoId?: string;
+          title?: string;
+          channel?: string;
+          thumbnail?: string;
+          fallback?: boolean;
+        };
+        if (!data.fallback && data.title) {
+          return {
+            source: "youtube",
+            videoId: data.videoId || videoId,
+            title: data.title,
+            channel: data.channel || "YouTube",
+            thumbnail: data.thumbnail || fallback.thumbnail,
+          };
+        }
+      }
+    } catch {
+      // Fallback to noembed
+    }
+  }
 
   try {
     const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
@@ -156,17 +239,29 @@ export async function fetchOembedClient(
   }
 }
 
-async function searchWithDataApi(
+export interface SearchPageResult {
+  items: YouTubeTrackMeta[];
+  nextToken?: string;
+  apiKey?: string;
+  clientVersion?: string;
+  mode: "desktop-native" | "api" | "piped";
+}
+
+async function searchWithDataApiPage(
   query: string,
-  apiKey: string
-): Promise<YouTubeTrackMeta[]> {
+  apiKey: string,
+  pageToken?: string
+): Promise<SearchPageResult> {
   const url = new URL("https://www.googleapis.com/youtube/v3/search");
   url.searchParams.set("part", "snippet");
   url.searchParams.set("type", "video");
   url.searchParams.set("videoEmbeddable", "true");
-  url.searchParams.set("maxResults", "30");
+  url.searchParams.set("maxResults", "50");
   url.searchParams.set("q", query);
   url.searchParams.set("key", apiKey);
+  if (pageToken) {
+    url.searchParams.set("pageToken", pageToken);
+  }
 
   const res = await fetch(url.toString(), {
     signal: AbortSignal.timeout(7000),
@@ -179,11 +274,13 @@ async function searchWithDataApi(
   }
 
   const data = (await res.json()) as {
+    nextPageToken?: string;
     items?: Array<{
       id?: { videoId?: string };
       snippet?: {
         title?: string;
         channelTitle?: string;
+        publishedAt?: string;
         thumbnails?: {
           high?: { url?: string };
           medium?: { url?: string };
@@ -194,14 +291,15 @@ async function searchWithDataApi(
   };
 
   const rawItems = (data.items || []).filter((i) => i.id?.videoId);
-  const videoIds = rawItems.map((i) => i.id!.videoId!).slice(0, 30);
+  const videoIds = rawItems.map((i) => i.id!.videoId!).slice(0, 50);
   const durationsMap = new Map<string, number | undefined>();
+  const viewsMap = new Map<string, string | undefined>();
   const nonEmbeddable = new Set<string>();
 
   if (videoIds.length > 0) {
     try {
       const vUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-      vUrl.searchParams.set("part", "contentDetails,status");
+      vUrl.searchParams.set("part", "contentDetails,status,statistics");
       vUrl.searchParams.set("id", videoIds.join(","));
       vUrl.searchParams.set("key", apiKey);
       const vRes = await fetch(vUrl.toString(), {
@@ -213,6 +311,7 @@ async function searchWithDataApi(
             id?: string;
             contentDetails?: { duration?: string };
             status?: { embeddable?: boolean };
+            statistics?: { viewCount?: string };
           }>;
         };
         for (const v of vData.items || []) {
@@ -224,14 +323,16 @@ async function searchWithDataApi(
               parseIsoDurationToSec(v.contentDetails.duration)
             );
           }
+          const formattedViews = formatCompactViews(v.statistics?.viewCount);
+          if (formattedViews) viewsMap.set(v.id, formattedViews);
         }
       }
     } catch {
-      // Duration enrichment is optional
+      // Optional
     }
   }
 
-  return rawItems
+  const items: YouTubeTrackMeta[] = rawItems
     .filter((item) => !nonEmbeddable.has(item.id!.videoId!))
     .map((item) => {
       const videoId = item.id!.videoId!;
@@ -247,13 +348,76 @@ async function searchWithDataApi(
           thumbs?.default?.url ||
           getYouTubeThumbnail(videoId),
         durationSec: durationsMap.get(videoId),
+        viewCountText: viewsMap.get(videoId),
+        publishedTimeText: formatRelativePublishedAt(item.snippet?.publishedAt),
       };
     });
+
+  return {
+    items,
+    nextToken: data.nextPageToken,
+    mode: "api",
+  };
 }
 
-async function searchKeylessPiped(
-  query: string
-): Promise<YouTubeTrackMeta[] | null> {
+export interface SearchPageCursor {
+  token?: string;
+  apiKey?: string;
+  clientVersion?: string;
+  mode?: "desktop-native" | "api" | "piped";
+}
+
+export async function searchYouTubePageClient(
+  query: string,
+  userApiKey: string,
+  cursor?: SearchPageCursor
+): Promise<SearchPageResult> {
+  const apiKey = userApiKey.trim();
+  if (apiKey) {
+    return searchWithDataApiPage(query, apiKey, cursor?.token);
+  }
+
+  // 1. Try local BeatBridgeDJ.exe / desktop-server backend when running locally
+  if (isLocalDesktopBackend()) {
+    try {
+      const params = new URLSearchParams();
+      params.set("q", query);
+      if (cursor?.token && cursor?.apiKey) {
+        params.set("token", cursor.token);
+        params.set("key", cursor.apiKey);
+        if (cursor.clientVersion) params.set("ver", cursor.clientVersion);
+      }
+
+      const localRes = await fetch(`/api/youtube/search?${params.toString()}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (localRes.ok) {
+        const data = (await localRes.json()) as {
+          items?: YouTubeTrackMeta[];
+          nextToken?: string;
+          apiKey?: string;
+          clientVersion?: string;
+        };
+        if (Array.isArray(data.items) && (data.items.length > 0 || cursor?.token)) {
+          return {
+            items: data.items.map((i) => ({ ...i, source: "youtube" })),
+            nextToken: data.nextToken || undefined,
+            apiKey: data.apiKey || cursor?.apiKey,
+            clientVersion: data.clientVersion || cursor?.clientVersion,
+            mode: "desktop-native",
+          };
+        }
+      }
+    } catch {
+      // Fall back to Piped
+    }
+
+    if (cursor?.token) {
+      return { items: [], mode: "desktop-native" };
+    }
+  }
+
+  // 2. Keyless Piped fallback
   for (const base of PIPED_INSTANCES) {
     try {
       const res = await fetch(
@@ -266,7 +430,9 @@ async function searchKeylessPiped(
           url?: string;
           title?: string;
           uploaderName?: string;
-          thumbnail?: string;
+          uploaderVerified?: boolean;
+          views?: number;
+          uploadedDate?: string;
           duration?: number;
         }>;
       };
@@ -282,29 +448,15 @@ async function searchKeylessPiped(
           thumbnail: getYouTubeThumbnail(videoId),
           durationSec:
             row.duration && row.duration > 0 ? row.duration : undefined,
+          viewCountText: formatCompactViews(row.views),
+          publishedTimeText: row.uploadedDate || undefined,
+          isVerified: Boolean(row.uploaderVerified),
         });
-        if (items.length >= 30) break;
       }
-      if (items.length > 0) return items;
+      if (items.length > 0) return { items, mode: "piped" };
     } catch {
-      // Try next public instance
+      // Try next
     }
-  }
-  return null;
-}
-
-export async function searchYouTubeClient(
-  query: string,
-  userApiKey: string
-): Promise<YouTubeTrackMeta[]> {
-  const apiKey = resolveEffectiveApiKey(userApiKey);
-  if (apiKey) {
-    return searchWithDataApi(query, apiKey);
-  }
-
-  const keyless = await searchKeylessPiped(query);
-  if (keyless && keyless.length > 0) {
-    return keyless;
   }
 
   const err = new Error("NEEDS_API_KEY");
@@ -312,11 +464,43 @@ export async function searchYouTubeClient(
   throw err;
 }
 
+export async function searchYouTubeClient(
+  query: string,
+  userApiKey: string
+): Promise<YouTubeTrackMeta[]> {
+  const res = await searchYouTubePageClient(query, userApiKey);
+  return res.items;
+}
+
 export async function fetchYouTubePlaylistClient(
   listId: string,
   userApiKey: string
 ): Promise<{ title: string; items: YouTubeTrackMeta[] }> {
-  const apiKey = resolveEffectiveApiKey(userApiKey);
+  const apiKey = userApiKey.trim();
+
+  if (!apiKey) {
+    try {
+      const localRes = await fetch(
+        `/api/youtube/playlist?list=${encodeURIComponent(listId)}`,
+        { signal: AbortSignal.timeout(7500) }
+      );
+      if (localRes.ok) {
+        const data = (await localRes.json()) as {
+          title?: string;
+          items?: YouTubeTrackMeta[];
+        };
+        if (Array.isArray(data.items) && data.items.length > 0) {
+          return {
+            title: data.title || "YouTube Playlist",
+            items: data.items.map((i) => ({ ...i, source: "youtube" })),
+          };
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
   if (apiKey) {
     const items: YouTubeTrackMeta[] = [];
     let pageToken = "";
@@ -409,7 +593,7 @@ export async function fetchYouTubePlaylistClient(
         return { title: data.name || "YouTube Playlist", items };
       }
     } catch {
-      // Try next public instance
+      // Try next
     }
   }
 

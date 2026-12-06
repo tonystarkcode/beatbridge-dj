@@ -1,27 +1,36 @@
 "use client";
 
-import React, { memo, useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpToLine,
+  BadgeCheck,
   BookmarkPlus,
   ClipboardPaste,
   Clock,
+  Eye,
   FileAudio,
-  Flame,
   FolderHeart,
   FolderOpen,
   HardDrive,
+  Heart,
   Link2,
   ListMusic,
   ListPlus,
   Loader2,
   Plus,
   Search,
+  Shuffle,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { DeckId, MostPlayedTrack, SavedSet, Track } from "@/types/dj";
+import {
+  DeckId,
+  FavoriteTrack,
+  SavedSet,
+  Track,
+} from "@/types/dj";
 import {
   createTrackInstance,
   extractMultipleVideoIds,
@@ -32,14 +41,15 @@ import {
 import {
   fetchOembedClient,
   fetchYouTubePlaylistClient,
-  fetchYouTubeSuggestionsJsonp,
-  searchYouTubeClient,
+  fetchYouTubeSuggestionsClient,
+  SearchPageCursor,
+  searchYouTubePageClient,
 } from "@/lib/youtubeClient";
 
 interface CrateAndSearchProps {
   youtubeApiKey: string;
   queue: Track[];
-  mostPlayed: MostPlayedTrack[];
+  favorites: FavoriteTrack[];
   localTracks: Track[];
   localImportProgress: string | null;
   onLoadDeck: (deckId: DeckId, track: Track) => void;
@@ -50,15 +60,18 @@ interface CrateAndSearchProps {
   onClearLocalTracks: () => void;
   onRemoveQueue: (trackId: string) => void;
   onMoveQueue: (index: number, direction: -1 | 1) => void;
+  onMoveQueueToTop: (index: number) => void;
+  onShuffleQueue: () => void;
   onClearQueue: () => void;
   onReplaceQueue: (tracks: Track[]) => void;
-  onClearMostPlayed: () => void;
+  onToggleFavorite: (track: Track) => void;
+  onClearFavorites: () => void;
   onOpenSettings: () => void;
   onNotice: (msg: string) => void;
 }
 
 type CrateTab =
-  | "mostPlayed"
+  | "favorites"
   | "offline"
   | "search"
   | "import"
@@ -90,7 +103,7 @@ async function resolveVideoIdsClient(videoIds: string[]): Promise<Track[]> {
 export const CrateAndSearch = memo(function CrateAndSearch({
   youtubeApiKey,
   queue,
-  mostPlayed,
+  favorites,
   localTracks,
   localImportProgress,
   onLoadDeck,
@@ -101,16 +114,23 @@ export const CrateAndSearch = memo(function CrateAndSearch({
   onClearLocalTracks,
   onRemoveQueue,
   onMoveQueue,
+  onMoveQueueToTop,
+  onShuffleQueue,
   onClearQueue,
   onReplaceQueue,
-  onClearMostPlayed,
+  onToggleFavorite,
+  onClearFavorites,
   onOpenSettings,
   onNotice,
 }: CrateAndSearchProps) {
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<CrateTab>("mostPlayed");
+  const [offlineFilter, setOfflineFilter] = useState("");
+  const [tab, setTab] = useState<CrateTab>("favorites");
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [searchCursor, setSearchCursor] = useState<SearchPageCursor | null>(null);
+  const [activeSearchTerm, setActiveSearchTerm] = useState<string>("");
   const [resultsTitle, setResultsTitle] = useState<string | null>(null);
   const [detectedPlaylistUrl, setDetectedPlaylistUrl] = useState<string | null>(
     null
@@ -121,18 +141,15 @@ export const CrateAndSearch = memo(function CrateAndSearch({
   const [newSetName, setNewSetName] = useState("");
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  // YouTube-style Autocomplete Suggestions state
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [highlightedIdx, setHighlightedIdx] = useState(-1);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const skipNextSuggestRef = useRef(false);
 
-  // Local file & folder picker refs
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Playlist & Bulk Copy-Paste Importer state
   const [playlistInput, setPlaylistInput] = useState("");
   const [bulkLinksInput, setBulkLinksInput] = useState("");
   const [isImporting, setIsImporting] = useState(false);
@@ -165,7 +182,6 @@ export const CrateAndSearch = memo(function CrateAndSearch({
     return () => document.removeEventListener("mousedown", onPointerDown);
   }, []);
 
-  // Live YouTube Autocomplete Suggestions via JSONP
   useEffect(() => {
     if (skipNextSuggestRef.current) {
       skipNextSuggestRef.current = false;
@@ -184,7 +200,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
 
     let cancelled = false;
     const timer = window.setTimeout(async () => {
-      const list = await fetchYouTubeSuggestionsJsonp(trimmed);
+      const list = await fetchYouTubeSuggestionsClient(trimmed);
       if (cancelled) return;
       setSuggestions(list);
       setSuggestionsOpen(list.length > 0);
@@ -223,6 +239,9 @@ export const CrateAndSearch = memo(function CrateAndSearch({
       channel: track.channel,
       thumbnail: track.thumbnail,
       durationSec: track.durationSec,
+      viewCountText: track.viewCountText,
+      publishedTimeText: track.publishedTimeText,
+      isVerified: track.isVerified,
       startOffsetSec: track.startOffsetSec,
     });
     rememberTracks([fresh]);
@@ -240,6 +259,9 @@ export const CrateAndSearch = memo(function CrateAndSearch({
       channel: track.channel,
       thumbnail: track.thumbnail,
       durationSec: track.durationSec,
+      viewCountText: track.viewCountText,
+      publishedTimeText: track.publishedTimeText,
+      isVerified: track.isVerified,
       startOffsetSec: track.startOffsetSec,
     });
     rememberTracks([fresh]);
@@ -304,6 +326,8 @@ export const CrateAndSearch = memo(function CrateAndSearch({
       setSearchError(null);
       setResultsTitle(null);
       setDetectedPlaylistUrl(null);
+      setSearchCursor(null);
+      setActiveSearchTerm("");
       setTab("search");
 
       const directVideoId = extractYouTubeVideoId(trimmed);
@@ -349,12 +373,13 @@ export const CrateAndSearch = memo(function CrateAndSearch({
         return;
       }
 
-      const cacheKey = `beatbridge_scache_pub_${trimmed.toLowerCase()}`;
+      const cacheKey = `beatbridge_scache_desk_v2_${trimmed.toLowerCase()}`;
       try {
         const cachedRaw = localStorage.getItem(cacheKey);
         if (cachedRaw) {
           const parsed = JSON.parse(cachedRaw) as {
             items: Track[];
+            cursor?: SearchPageCursor | null;
             cachedAt: number;
           };
           if (
@@ -363,6 +388,8 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             Date.now() - parsed.cachedAt < 1000 * 60 * 60 * 6
           ) {
             setSearchResults(parsed.items);
+            setActiveSearchTerm(trimmed);
+            setSearchCursor(parsed.cursor || null);
             setResultsTitle(`Search: "${trimmed}" (${parsed.items.length})`);
             return;
           }
@@ -373,9 +400,20 @@ export const CrateAndSearch = memo(function CrateAndSearch({
 
       setIsLoading(true);
       try {
-        const items = await searchYouTubeClient(trimmed, youtubeApiKey);
-        const tracks = items.map((item) => createTrackInstance(item));
+        const page = await searchYouTubePageClient(trimmed, youtubeApiKey);
+        const tracks = page.items.map((item) => createTrackInstance(item));
+        const nextCursor: SearchPageCursor | null = page.nextToken
+          ? {
+              token: page.nextToken,
+              apiKey: page.apiKey,
+              clientVersion: page.clientVersion,
+              mode: page.mode,
+            }
+          : null;
+
         setSearchResults(tracks);
+        setActiveSearchTerm(trimmed);
+        setSearchCursor(nextCursor);
         setResultsTitle(`Search: "${trimmed}" (${tracks.length})`);
 
         if (tracks.length === 0) {
@@ -386,7 +424,11 @@ export const CrateAndSearch = memo(function CrateAndSearch({
           try {
             localStorage.setItem(
               cacheKey,
-              JSON.stringify({ items: tracks, cachedAt: Date.now() })
+              JSON.stringify({
+                items: tracks,
+                cursor: nextCursor,
+                cachedAt: Date.now(),
+              })
             );
           } catch {
             // Ignore quota errors
@@ -406,6 +448,41 @@ export const CrateAndSearch = memo(function CrateAndSearch({
     },
     [loadPlaylistByUrl, onNotice, youtubeApiKey]
   );
+
+  const loadMoreSearchResults = useCallback(async () => {
+    if (!searchCursor?.token || !activeSearchTerm || isLoadingMore) return;
+    setIsLoadingMore(true);
+    try {
+      const page = await searchYouTubePageClient(
+        activeSearchTerm,
+        youtubeApiKey,
+        searchCursor
+      );
+      const nextCursor: SearchPageCursor | null = page.nextToken
+        ? {
+            token: page.nextToken,
+            apiKey: page.apiKey ?? searchCursor.apiKey,
+            clientVersion: page.clientVersion ?? searchCursor.clientVersion,
+            mode: page.mode,
+          }
+        : null;
+      setSearchCursor(nextCursor);
+
+      if (page.items.length > 0) {
+        const existingIds = new Set(searchResults.map((t) => t.videoId));
+        const fresh = page.items
+          .filter((item) => !existingIds.has(item.videoId))
+          .map((item) => createTrackInstance(item));
+        const merged = [...searchResults, ...fresh];
+        setSearchResults(merged);
+        setResultsTitle(`Search: "${activeSearchTerm}" (${merged.length})`);
+      }
+    } catch {
+      onNotice("Aur results load karne me network issue aaya.");
+    } finally {
+      setIsLoadingMore(false);
+    }
+  }, [activeSearchTerm, isLoadingMore, onNotice, searchCursor, searchResults, youtubeApiKey]);
 
   const handleSearchOrPaste = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -595,23 +672,48 @@ export const CrateAndSearch = memo(function CrateAndSearch({
     }
   };
 
-  const activeList: Array<Track & { playCount?: number }> =
+  const filteredOffline = useMemo(() => {
+    const q = offlineFilter.trim().toLowerCase();
+    if (!q) return localTracks;
+    return localTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) || t.channel.toLowerCase().includes(q)
+    );
+  }, [localTracks, offlineFilter]);
+
+  const favoriteKeys = useMemo(() => {
+    return new Set(
+      favorites.map((f) =>
+        f.source === "local" && f.localKey ? f.localKey : f.videoId
+      )
+    );
+  }, [favorites]);
+
+  const isTrackFav = useCallback(
+    (track: Track) =>
+      favoriteKeys.has(
+        track.source === "local" && track.localKey ? track.localKey : track.videoId
+      ),
+    [favoriteKeys]
+  );
+
+  const activeList: Track[] =
     tab === "search"
       ? searchResults
       : tab === "offline"
-        ? localTracks
+        ? filteredOffline
         : tab === "recent"
           ? recentTracks
-          : mostPlayed;
+          : favorites;
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
       {/* Left: Up Next Queue */}
       <section
         aria-label="Up Next DJ Queue"
-        className="flex flex-col rounded-2xl border border-[#312E81] bg-[#1B1B30]/95 p-4 lg:col-span-5"
+        className="flex flex-col rounded-2xl border border-[#2E2B6B] bg-[#141428] p-4 lg:col-span-5"
       >
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ListMusic className="h-4 w-4 text-emerald-400" />
             <h2 className="font-display text-sm tracking-wide text-slate-100">
@@ -620,13 +722,26 @@ export const CrateAndSearch = memo(function CrateAndSearch({
           </div>
 
           {queue.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearQueue}
-              className="cursor-pointer rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
-            >
-              Clear Queue
-            </button>
+            <div className="flex items-center gap-1.5">
+              {queue.length > 1 && (
+                <button
+                  type="button"
+                  onClick={onShuffleQueue}
+                  title="Shuffle queue order"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/30"
+                >
+                  <Shuffle className="h-3 w-3" />
+                  Shuffle
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClearQueue}
+                className="cursor-pointer rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
+              >
+                Clear
+              </button>
+            </div>
           )}
         </div>
 
@@ -635,12 +750,12 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             type="text"
             value={newSetName}
             onChange={(e) => setNewSetName(e.target.value)}
-            placeholder="Set name (e.g. Sangeet Night)"
-            className="flex-1 rounded-xl border border-[#312E81] bg-[#0F0F23] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+            placeholder="Set name (e.g. Wedding Sangeet)"
+            className="flex-1 rounded-xl border border-[#2E2B6B] bg-[#0B0B1A] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
           />
           <button
             type="submit"
-            className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[#312E81] bg-[#27273B] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#312E81]/70"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[#2E2B6B] bg-[#212138] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2E2B6B]/70"
           >
             <BookmarkPlus className="h-3.5 w-3.5 text-emerald-400" />
             Save Set
@@ -649,7 +764,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
 
         <div className="max-h-[420px] flex-1 space-y-2 overflow-y-auto pr-1">
           {queue.length === 0 ? (
-            <div className="flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#312E81] bg-[#0F0F23]/50 p-4 text-center">
+            <div className="flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#2E2B6B] bg-[#0B0B1A]/60 p-4 text-center">
               <Sparkles className="mb-2 h-6 w-6 text-slate-500" />
               <p className="text-xs font-medium text-slate-300">
                 Queue abhi khali hai
@@ -663,7 +778,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             queue.map((track, idx) => (
               <div
                 key={track.id}
-                className="flex items-center gap-2.5 rounded-xl border border-[#312E81]/70 bg-[#0F0F23]/80 p-2 transition hover:border-indigo-400/60"
+                className="flex items-center gap-2 rounded-xl border border-[#2E2B6B]/70 bg-[#0B0B1A]/90 p-2 transition hover:border-indigo-400/60"
               >
                 <span className="w-4 text-center font-mono text-[11px] text-slate-500">
                   {idx + 1}
@@ -704,12 +819,23 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                   >
                     B
                   </button>
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onMoveQueueToTop(idx)}
+                      title="Play Next (#1)"
+                      aria-label="Move to top"
+                      className="cursor-pointer rounded-md p-1 text-emerald-400 hover:bg-[#212138]"
+                    >
+                      <ArrowUpToLine className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={idx === 0}
                     onClick={() => onMoveQueue(idx, -1)}
                     aria-label="Move up"
-                    className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-[#27273B] hover:text-white disabled:opacity-30"
+                    className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-[#212138] hover:text-white disabled:opacity-30"
                   >
                     <ArrowUp className="h-3.5 w-3.5" />
                   </button>
@@ -718,9 +844,24 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                     disabled={idx === queue.length - 1}
                     onClick={() => onMoveQueue(idx, 1)}
                     aria-label="Move down"
-                    className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-[#27273B] hover:text-white disabled:opacity-30"
+                    className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-[#212138] hover:text-white disabled:opacity-30"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(track)}
+                    title={isTrackFav(track) ? "Remove Favorite" : "Save to Favorites"}
+                    aria-label={`Favorite ${track.title}`}
+                    className={`cursor-pointer rounded-md p-1 transition ${
+                      isTrackFav(track)
+                        ? "text-rose-400"
+                        : "text-slate-500 hover:text-rose-300"
+                    }`}
+                  >
+                    <Heart
+                      className={`h-3.5 w-3.5 ${isTrackFav(track) ? "fill-current" : ""}`}
+                    />
                   </button>
                   <button
                     type="button"
@@ -740,7 +881,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
       {/* Right: Search, Offline Desktop Loader, Playlist/Paste, Most Played */}
       <section
         aria-label="YouTube Search and Music Crate"
-        className="flex flex-col rounded-2xl border border-[#312E81] bg-[#1B1B30]/95 p-4 lg:col-span-7"
+        className="flex flex-col rounded-2xl border border-[#2E2B6B] bg-[#141428] p-4 lg:col-span-7"
       >
         <div ref={searchBoxRef} className="relative mb-3">
           <form onSubmit={handleSearchOrPaste} className="flex flex-wrap gap-2">
@@ -775,7 +916,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                 aria-label="YouTube song search or URL input"
                 aria-expanded={suggestionsOpen}
                 placeholder="YouTube song search karein (live suggestions) ya YouTube URL / Playlist paste karein..."
-                className="w-full rounded-xl border border-[#312E81] bg-[#0F0F23] py-2.5 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/30"
+                className="w-full rounded-xl border border-[#2E2B6B] bg-[#0B0B1A] py-2.5 pl-9 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/30"
               />
             </div>
             <button
@@ -797,7 +938,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
               id="yt-search-suggestions"
               role="listbox"
               aria-label="YouTube search suggestions"
-              className="absolute left-0 right-0 top-full z-40 mt-1.5 max-h-72 overflow-y-auto rounded-xl border border-[#312E81] bg-[#0F0F23] py-1.5 shadow-2xl shadow-black/60"
+              className="absolute left-0 right-0 top-full z-40 mt-1.5 max-h-72 overflow-y-auto rounded-xl border border-[#2E2B6B] bg-[#0B0B1A] py-1.5 shadow-2xl shadow-black/70"
             >
               {suggestions.map((item, idx) => (
                 <li
@@ -813,8 +954,8 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                     }}
                     className={`flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2 text-left text-xs transition ${
                       highlightedIdx === idx
-                        ? "bg-[#312E81] text-white"
-                        : "text-slate-200 hover:bg-[#1B1B30]"
+                        ? "bg-[#2E2B6B] text-white"
+                        : "text-slate-200 hover:bg-[#1C1C34]"
                     }`}
                   >
                     <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -827,13 +968,13 @@ export const CrateAndSearch = memo(function CrateAndSearch({
         </div>
 
         {/* Crate Tabs */}
-        <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-[#312E81]/60 pb-2.5">
+        <div className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-[#2E2B6B]/60 pb-2.5">
           {(
             [
               {
-                id: "mostPlayed",
-                label: `Most Played (${mostPlayed.length})`,
-                icon: Flame,
+                id: "favorites",
+                label: `Favorites (${favorites.length})`,
+                icon: Heart,
               },
               {
                 id: "offline",
@@ -872,7 +1013,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                 className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? "bg-[#4338CA] text-white"
-                    : "bg-[#27273B]/70 text-slate-300 hover:bg-[#27273B]"
+                    : "bg-[#212138]/80 text-slate-300 hover:bg-[#212138]"
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -881,18 +1022,26 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             );
           })}
 
-          {tab === "mostPlayed" && mostPlayed.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearMostPlayed}
-              className="ml-auto cursor-pointer rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-400 hover:border-red-500/40 hover:text-red-300"
-            >
-              Reset History
-            </button>
+          {tab === "favorites" && favorites.length > 0 && (
+            <div className="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleAddAllToQueue(favorites)}
+                className="cursor-pointer rounded-lg bg-[#22C55E] px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                + Queue All
+              </button>
+              <button
+                type="button"
+                onClick={onClearFavorites}
+                className="cursor-pointer rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-400 hover:border-red-500/40 hover:text-red-300"
+              >
+                Clear
+              </button>
+            </div>
           )}
         </div>
 
-        {/* Hidden Inputs for Offline Desktop Audio Files & Folders */}
         <input
           ref={fileInputRef}
           type="file"
@@ -920,7 +1069,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
           }}
         />
 
-        {/* Offline / Folder Controls Banner */}
+        {/* Offline / Folder Controls + Instant Filter */}
         {tab === "offline" && (
           <div
             onDragOver={(e) => {
@@ -929,65 +1078,76 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             }}
             onDragLeave={() => setIsDraggingFiles(false)}
             onDrop={handleLocalDrop}
-            className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 transition ${
+            className={`mb-3 space-y-2.5 rounded-xl border p-3 transition ${
               isDraggingFiles
                 ? "border-emerald-400 bg-emerald-500/15"
-                : "border-[#312E81]/80 bg-[#0F0F23]/75"
+                : "border-[#2E2B6B] bg-[#0B0B1A]/80"
             }`}
           >
-            <div className="min-w-0">
-              <p className="text-xs font-semibold text-slate-100">
-                Desktop Offline Songs &amp; Folders (Thumbnail ke saath)
-              </p>
-              <p className="text-[11px] text-slate-400">
-                {localImportProgress ||
-                  "MP3, WAV, M4A, FLAC, OGG files ya poora Folder add karein (ya yahan drag-drop karein)."}
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-100">
+                  Desktop Offline Songs &amp; Folders (ID3 Art + EQ Enabled)
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  {localImportProgress ||
+                    "MP3, WAV, M4A, FLAC, OGG files ya poora Folder add karein (ya yahan drag-drop karein)."}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30"
+                >
+                  <FileAudio className="h-3.5 w-3.5" />
+                  Add Songs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#22C55E] px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Add Folder
+                </button>
+                {localTracks.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleAddAllToQueue(filteredOffline)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Queue All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearLocalTracks}
+                      className="cursor-pointer rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300 hover:bg-red-500/20"
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30"
-              >
-                <FileAudio className="h-3.5 w-3.5" />
-                Add Songs
-              </button>
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#22C55E] px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                Add Folder
-              </button>
-              {localTracks.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => handleAddAllToQueue(localTracks)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
-                  >
-                    <Plus className="h-3 w-3" />
-                    Queue All
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onClearLocalTracks}
-                    className="cursor-pointer rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300 hover:bg-red-500/20"
-                  >
-                    Clear
-                  </button>
-                </>
-              )}
-            </div>
+
+            {localTracks.length > 0 && (
+              <input
+                type="text"
+                value={offlineFilter}
+                onChange={(e) => setOfflineFilter(e.target.value)}
+                placeholder="Offline songs me filter karein (song name / artist)..."
+                className="w-full rounded-lg border border-[#2E2B6B] bg-[#141428] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+            )}
           </div>
         )}
 
-        {/* Search Results Header */}
         {tab === "search" &&
           (resultsTitle || detectedPlaylistUrl || searchResults.length > 1) && (
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#312E81]/80 bg-[#0F0F23]/70 px-3 py-2 text-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2E2B6B] bg-[#0B0B1A]/80 px-3 py-2 text-xs">
               <span className="font-medium text-slate-200">
                 {resultsTitle || `${searchResults.length} tracks ready`}
               </span>
@@ -1020,8 +1180,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
         {tab === "search" && searchError === "NEEDS_API_KEY" && (
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
             <span>
-              GitHub static site par reliable 30-result search ke liye{" "}
-              <strong>Settings</strong> me apni free{" "}
+              Backup search ke liye <strong>Settings</strong> me free{" "}
               <strong>YouTube Data API v3 Key</strong> paste karein — ya seedha
               YouTube URL paste karein!
             </span>
@@ -1043,7 +1202,6 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             </div>
           )}
 
-        {/* Tab: Playlist / Bulk Paste Importer */}
         {tab === "import" ? (
           <div className="max-h-[420px] space-y-4 overflow-y-auto pr-1">
             {importError && (
@@ -1054,7 +1212,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
 
             <form
               onSubmit={(e) => handleImportPlaylist(e)}
-              className="space-y-2.5 rounded-xl border border-[#312E81]/80 bg-[#0F0F23]/75 p-3.5"
+              className="space-y-2.5 rounded-xl border border-[#2E2B6B] bg-[#0B0B1A]/80 p-3.5"
             >
               <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
                 <ListPlus className="h-4 w-4 text-cyan-400" />
@@ -1069,7 +1227,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                 value={playlistInput}
                 onChange={(e) => setPlaylistInput(e.target.value)}
                 placeholder="https://www.youtube.com/playlist?list=PL..."
-                className="w-full rounded-xl border border-[#312E81] bg-[#1B1B30] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-[#2E2B6B] bg-[#141428] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
               />
               <div className="flex flex-wrap gap-2">
                 <button
@@ -1096,16 +1254,16 @@ export const CrateAndSearch = memo(function CrateAndSearch({
               </div>
             </form>
 
-            <div className="space-y-2.5 rounded-xl border border-[#312E81]/80 bg-[#0F0F23]/75 p-3.5">
+            <div className="space-y-2.5 rounded-xl border border-[#2E2B6B] bg-[#0B0B1A]/80 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
                   <ClipboardPaste className="h-4 w-4 text-emerald-400" />
-                  YouTube se Multiple Links Copy-Paste Karein (Bina API Key)
+                  YouTube se Multiple Links Copy-Paste Karein
                 </h3>
                 <button
                   type="button"
                   onClick={handlePasteFromClipboard}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#312E81] bg-[#27273B] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-[#312E81]/70"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#2E2B6B] bg-[#212138] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-[#2E2B6B]/70"
                 >
                   <ClipboardPaste className="h-3 w-3 text-emerald-400" />
                   Paste Clipboard
@@ -1122,7 +1280,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                 placeholder={
                   "https://www.youtube.com/watch?v=K4DyBUG242c\nhttps://youtu.be/yJg-Y5byMMw\nbM7SZ5SBzyY"
                 }
-                className="w-full rounded-xl border border-[#312E81] bg-[#1B1B30] px-3 py-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                className="w-full rounded-xl border border-[#2E2B6B] bg-[#141428] px-3 py-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
               />
               <div className="flex flex-wrap gap-2">
                 <button
@@ -1142,7 +1300,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                   type="button"
                   disabled={isImporting}
                   onClick={() => handleImportBulkLinks("results")}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#312E81] bg-[#27273B] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#312E81]/70 disabled:opacity-50"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#2E2B6B] bg-[#212138] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2E2B6B]/70 disabled:opacity-50"
                 >
                   Preview in Results
                 </button>
@@ -1152,7 +1310,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
         ) : tab === "sets" ? (
           <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
             {savedSets.length === 0 ? (
-              <div className="flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#312E81] bg-[#0F0F23]/50 p-4 text-center text-xs text-slate-400">
+              <div className="flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#2E2B6B] bg-[#0B0B1A]/60 p-4 text-center text-xs text-slate-400">
                 Koi saved DJ set nahi hai. Left side me Queue bana kar &quot;Save
                 Set&quot; dabayein!
               </div>
@@ -1160,7 +1318,7 @@ export const CrateAndSearch = memo(function CrateAndSearch({
               savedSets.map((set) => (
                 <div
                   key={set.id}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-[#312E81]/70 bg-[#0F0F23]/80 p-3"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-[#2E2B6B]/70 bg-[#0B0B1A]/90 p-3"
                 >
                   <div>
                     <p className="text-xs font-semibold text-slate-100">
@@ -1209,30 +1367,39 @@ export const CrateAndSearch = memo(function CrateAndSearch({
             )}
           </div>
         ) : (
-          /* Track Cards Grid (Most Played, Offline Desktop, Search Results, Recent) */
-          <div className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2">
+          <div
+            onScroll={(e) => {
+              if (tab !== "search" || !searchCursor?.token || isLoadingMore) return;
+              const el = e.currentTarget;
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) {
+                loadMoreSearchResults();
+              }
+            }}
+            className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2"
+          >
             {activeList.length === 0 ? (
-              <div className="col-span-full flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#312E81] bg-[#0F0F23]/50 p-4 text-center text-xs text-slate-400">
-                {tab === "mostPlayed" ? (
+              <div className="col-span-full flex h-44 flex-col items-center justify-center rounded-xl border border-dashed border-[#2E2B6B] bg-[#0B0B1A]/60 p-4 text-center text-xs text-slate-400">
+                {tab === "favorites" ? (
                   <>
-                    <Flame className="mb-2 h-6 w-6 text-amber-400" />
+                    <Heart className="mb-2 h-6 w-6 text-rose-400" />
                     <p className="font-medium text-slate-200">
-                      Jo gaana baar-baar bajega, wo yahan top par aayega!
+                      Apne pasandida gaano par ♥ dabakar yahan Favorite save karein!
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500">
-                      YouTube song search karein ya &quot;Offline / Folder&quot; se
-                      desktop gaane load karein.
+                      Deck par (Key: V) ya kisi bhi Search/Offline song ke ♥ button par click karein.
                     </p>
                   </>
                 ) : tab === "offline" ? (
                   <>
                     <FolderOpen className="mb-2 h-6 w-6 text-emerald-400" />
                     <p className="font-medium text-slate-200">
-                      Abhi koi offline desktop gaana add nahi hai
+                      {offlineFilter
+                        ? "Filter me koi match nahi mila"
+                        : "Abhi koi offline desktop gaana add nahi hai"}
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500">
                       Upar &quot;Add Songs&quot; ya &quot;Add Folder&quot; click karein —
-                      sabka thumbnail automatically dikhega aur offline bhi chalega!
+                      sabka thumbnail + 5-Band EQ milega!
                     </p>
                   </>
                 ) : tab === "search" ? (
@@ -1245,10 +1412,10 @@ export const CrateAndSearch = memo(function CrateAndSearch({
               activeList.map((track) => (
                 <div
                   key={track.id}
-                  className="group flex flex-col justify-between gap-2.5 rounded-xl border border-[#312E81]/70 bg-[#0F0F23]/80 p-2.5 transition hover:border-indigo-400/70"
+                  className="group flex flex-col justify-between gap-2.5 rounded-xl border border-[#2E2B6B]/70 bg-[#0B0B1A]/90 p-2.5 transition hover:border-indigo-400/70"
                 >
                   <div className="flex gap-2.5">
-                    <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-[#27273B]">
+                    <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-[#212138]">
                       <img
                         src={track.thumbnail}
                         alt={track.title}
@@ -1261,15 +1428,13 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                           {formatTime(track.durationSec)}
                         </span>
                       )}
-                      {tab === "mostPlayed" &&
-                        track.playCount != null &&
-                        track.playCount > 0 && (
-                          <span className="absolute left-1 top-1 inline-flex items-center gap-0.5 rounded bg-amber-500/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950">
-                            <Flame className="h-2.5 w-2.5" />
-                            {track.playCount}x
-                          </span>
-                        )}
-                      {track.source === "local" && tab !== "mostPlayed" && (
+                      {tab === "favorites" && (
+                        <span className="absolute left-1 top-1 inline-flex items-center gap-0.5 rounded bg-rose-500/90 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
+                          <Heart className="h-2.5 w-2.5 fill-current" />
+                          FAV
+                        </span>
+                      )}
+                      {track.source === "local" && tab !== "favorites" && (
                         <span className="absolute left-1 top-1 rounded bg-emerald-500/90 px-1 py-0.5 font-mono text-[9px] font-bold text-slate-950">
                           LOCAL
                         </span>
@@ -1282,9 +1447,40 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                       >
                         {track.title}
                       </h3>
-                      <p className="mt-0.5 truncate text-[11px] text-slate-400">
-                        {track.channel}
+                      <p className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-slate-400">
+                        <span className="truncate">{track.channel}</span>
+                        {track.isVerified && (
+                          <BadgeCheck
+                            className="h-3 w-3 shrink-0 text-cyan-400"
+                            aria-label="Verified channel"
+                          />
+                        )}
                       </p>
+                      {(track.viewCountText ||
+                        track.publishedTimeText ||
+                        (track.source === "local" && track.fileSize)) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
+                          {track.viewCountText && (
+                            <span className="inline-flex items-center gap-1 text-slate-400">
+                              <Eye className="h-2.5 w-2.5 text-cyan-400/80" />
+                              {track.viewCountText}
+                            </span>
+                          )}
+                          {track.publishedTimeText && (
+                            <span className="inline-flex items-center gap-1 text-slate-400">
+                              <Clock className="h-2.5 w-2.5 text-indigo-400/80" />
+                              {track.publishedTimeText}
+                            </span>
+                          )}
+                          {track.source === "local" &&
+                            track.fileSize != null &&
+                            track.fileSize > 0 && (
+                              <span className="font-mono text-emerald-400/80">
+                                {(track.fileSize / (1024 * 1024)).toFixed(1)} MB
+                              </span>
+                            )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1311,6 +1507,25 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                     >
                       Deck B
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => onToggleFavorite(track)}
+                      title={
+                        isTrackFav(track)
+                          ? "Remove from Favorites"
+                          : "Save to Favorites"
+                      }
+                      aria-label={`Favorite ${track.title}`}
+                      className={`cursor-pointer rounded-lg border p-1.5 transition ${
+                        isTrackFav(track)
+                          ? "border-rose-500/60 bg-rose-500/20 text-rose-300"
+                          : "border-slate-700 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+                      }`}
+                    >
+                      <Heart
+                        className={`h-3.5 w-3.5 ${isTrackFav(track) ? "fill-current" : ""}`}
+                      />
+                    </button>
                     {tab === "offline" && track.localKey && (
                       <button
                         type="button"
@@ -1324,6 +1539,28 @@ export const CrateAndSearch = memo(function CrateAndSearch({
                   </div>
                 </div>
               ))
+            )}
+            {tab === "search" && searchCursor?.token && (
+              <div className="col-span-full flex justify-center pt-1">
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={loadMoreSearchResults}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/50 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                >
+                  {isLoadingMore ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Aur gaane load ho rahe hain...
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="h-3.5 w-3.5" />
+                      Load More Results (Unlimited)
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
         )}
