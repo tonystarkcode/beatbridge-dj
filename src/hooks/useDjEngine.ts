@@ -87,7 +87,10 @@ export function useDjEngine() {
     A: null,
     B: null,
   });
-  const crossfadeRafRef = useRef<number | null>(null);
+  const crossfadeTimerRef = useRef<number | null>(null);
+  const bgAudioCtxRef = useRef<AudioContext | null>(null);
+  const bgKeepAliveStartedRef = useRef<boolean>(false);
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
   const autoMixTriggeredForTrackRef = useRef<string | null>(null);
   const hasHydratedStorageRef = useRef<boolean>(false);
   const hasAutoLoadedDefaultRef = useRef<boolean>(false);
@@ -394,6 +397,60 @@ export function useDjEngine() {
     }
   }, []);
 
+  const ensureBackgroundKeepAlive = useCallback(() => {
+    if (typeof window === "undefined") return;
+
+    // 1) Keep an almost-silent Web Audio node active so Chrome/Android treats the page
+    // as an active audio session and avoids throttling timers/playback in background tabs.
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (AudioCtx) {
+        if (!bgAudioCtxRef.current) {
+          bgAudioCtxRef.current = new AudioCtx();
+        }
+        const ctx = bgAudioCtxRef.current;
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+        if (!bgKeepAliveStartedRef.current) {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = 30;
+          gain.gain.value = 0.00001; // inaudible keep-alive pulse
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          bgKeepAliveStartedRef.current = true;
+        }
+      }
+    } catch {
+      // Ignore Web Audio restriction if not yet unlocked
+    }
+
+    // 2) Request WakeLock when supported so screen lock / background doesn't sleep playback
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: {
+          request: (type: "screen") => Promise<{ release?: () => Promise<void> }>;
+        };
+      };
+      if (nav.wakeLock && !wakeLockRef.current) {
+        nav.wakeLock
+          .request("screen")
+          .then((sentinel) => {
+            wakeLockRef.current = sentinel;
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Ignore unsupported WakeLock
+    }
+  }, []);
+
   const loadTrackToDeck = useCallback(
     (deckId: DeckId, track: Track, options: LoadTrackOptions = {}) => {
       const {
@@ -401,6 +458,9 @@ export function useDjEngine() {
         preBuffer = settingsRef.current.preBufferEnabled,
       } = options;
 
+      if (autoPlay) {
+        ensureBackgroundKeepAlive();
+      }
       cancelWarming(deckId);
 
       const startSeconds = track.startOffsetSec || 0;
@@ -538,7 +598,7 @@ export function useDjEngine() {
         }));
       }
     },
-    [applyVolumes, cancelWarming]
+    [applyVolumes, cancelWarming, ensureBackgroundKeepAlive]
   );
 
   const preCueStandbyFromQueue = useCallback(
@@ -559,9 +619,10 @@ export function useDjEngine() {
 
   const triggerCrossfade = useCallback(
     (targetDeck: DeckId, customDurationSec?: number) => {
-      if (crossfadeRafRef.current) {
-        cancelAnimationFrame(crossfadeRafRef.current);
-        crossfadeRafRef.current = null;
+      ensureBackgroundKeepAlive();
+      if (crossfadeTimerRef.current) {
+        window.clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
       }
 
       const sourceDeck: DeckId = targetDeck === "A" ? "B" : "A";
@@ -617,7 +678,10 @@ export function useDjEngine() {
       const startTime = performance.now();
       let lastUiSync = 0;
 
-      const step = (now: number) => {
+      // Use setInterval instead of requestAnimationFrame so crossfading and auto-mix
+      // keep running even when the tab/browser is in the background or minimized.
+      const step = () => {
+        const now = performance.now();
         const elapsed = now - startTime;
         const rawProgress = Math.min(1, elapsed / durationMs);
         const eased = 0.5 - 0.5 * Math.cos(Math.PI * rawProgress);
@@ -633,10 +697,11 @@ export function useDjEngine() {
           setCrossfadeProgress(Math.round(rawProgress * 100));
         }
 
-        if (rawProgress < 1) {
-          crossfadeRafRef.current = requestAnimationFrame(step);
-        } else {
-          crossfadeRafRef.current = null;
+        if (rawProgress >= 1) {
+          if (crossfadeTimerRef.current) {
+            window.clearInterval(crossfadeTimerRef.current);
+            crossfadeTimerRef.current = null;
+          }
           setIsCrossfading(false);
           isCrossfadingRef.current = false;
           setCrossfadeProgress(100);
@@ -666,9 +731,17 @@ export function useDjEngine() {
         }
       };
 
-      crossfadeRafRef.current = requestAnimationFrame(step);
+      step();
+      crossfadeTimerRef.current = window.setInterval(step, 33);
     },
-    [applyVolumes, cancelWarming, loadTrackToDeck, setCrossfader, showNotice]
+    [
+      applyVolumes,
+      cancelWarming,
+      ensureBackgroundKeepAlive,
+      loadTrackToDeck,
+      setCrossfader,
+      showNotice,
+    ]
   );
 
   // Initialize persistent HTML5 <audio> elements for 0ms offline desktop playback
@@ -981,7 +1054,10 @@ export function useDjEngine() {
 
     return () => {
       cancelled = true;
-      if (crossfadeRafRef.current) cancelAnimationFrame(crossfadeRafRef.current);
+      if (crossfadeTimerRef.current) {
+        window.clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
     };
   }, [
     applyVolumes,
@@ -1119,6 +1195,7 @@ export function useDjEngine() {
       if (!deck.track) return;
 
       setAudioUnlocked(true);
+      ensureBackgroundKeepAlive();
       cancelWarming(deckId);
 
       if (deck.track.source === "local") {
@@ -1149,7 +1226,7 @@ export function useDjEngine() {
         // Ignore
       }
     },
-    [applyVolumes, cancelWarming, showNotice]
+    [applyVolumes, cancelWarming, ensureBackgroundKeepAlive, showNotice]
   );
 
   const cueToStart = useCallback((deckId: DeckId) => {
@@ -1469,6 +1546,7 @@ export function useDjEngine() {
 
   const unlockAudioSession = useCallback(() => {
     setAudioUnlocked(true);
+    ensureBackgroundKeepAlive();
     (["A", "B"] as DeckId[]).forEach((id) => {
       const p = playersRef.current[id];
       if (p && !warmingRef.current[id]) {
@@ -1480,8 +1558,104 @@ export function useDjEngine() {
       }
     });
     applyVolumes(crossfaderRef.current, masterVolumeRef.current);
-    showNotice("Audio unlocked — instant crossfade ready!");
-  }, [applyVolumes, showNotice]);
+    showNotice("Audio unlocked — background playback & crossfade ready!");
+  }, [applyVolumes, ensureBackgroundKeepAlive, showNotice]);
+
+  // Keep Web Audio session resumed on visibility changes & clean up timers on unmount
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === "hidden" ||
+        document.visibilityState === "visible"
+      ) {
+        const ctx = bgAudioCtxRef.current;
+        if (ctx && ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (crossfadeTimerRef.current) {
+        window.clearInterval(crossfadeTimerRef.current);
+        crossfadeTimerRef.current = null;
+      }
+      if (wakeLockRef.current?.release) {
+        wakeLockRef.current.release().catch(() => {});
+      }
+    };
+  }, []);
+
+  // Sync MediaSession metadata + OS/phone lockscreen transport controls for background playback
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+      return;
+    }
+
+    const active = decks[activeDeck];
+    const otherId: DeckId = activeDeck === "A" ? "B" : "A";
+    const playingDeck =
+      active.status === "playing"
+        ? active
+        : decks[otherId].status === "playing"
+          ? decks[otherId]
+          : active;
+
+    if (playingDeck.track && typeof MediaMetadata !== "undefined") {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: playingDeck.track.title,
+          artist: playingDeck.track.channel || "BeatBridge DJ",
+          album: `BeatBridge DJ • Deck ${playingDeck.deckId}`,
+          artwork: playingDeck.track.thumbnail
+            ? [{ src: playingDeck.track.thumbnail, sizes: "512x512" }]
+            : [],
+        });
+      } catch {
+        // Ignore invalid metadata image URLs
+      }
+    }
+
+    navigator.mediaSession.playbackState =
+      playingDeck.status === "playing" ? "playing" : "paused";
+
+    const tryHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null
+    ) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported MediaSession action
+      }
+    };
+
+    tryHandler("play", () => {
+      const target = activeDeckRef.current;
+      if (decksRef.current[target].status !== "playing") {
+        togglePlayPause(target);
+      }
+    });
+    tryHandler("pause", () => {
+      const target = activeDeckRef.current;
+      if (decksRef.current[target].status === "playing") {
+        togglePlayPause(target);
+      }
+    });
+    tryHandler("seekbackward", () => seekRelative(activeDeckRef.current, -10));
+    tryHandler("seekforward", () => seekRelative(activeDeckRef.current, 10));
+    tryHandler("nexttrack", () => {
+      const nextDeck: DeckId = activeDeckRef.current === "A" ? "B" : "A";
+      triggerCrossfade(nextDeck);
+    });
+  }, [
+    activeDeck,
+    decks,
+    seekRelative,
+    togglePlayPause,
+    triggerCrossfade,
+  ]);
 
   // Global DJ keyboard shortcuts: Space = Play/Pause, ← / → = ±10s Seek, F = Auto Fade
   useEffect(() => {

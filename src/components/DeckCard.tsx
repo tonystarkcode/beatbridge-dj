@@ -175,7 +175,7 @@ export const DeckCard = memo(function DeckCard({
       <div className="relative mb-3 aspect-video w-full overflow-hidden rounded-xl border border-[#312E81]/80 bg-[#0F0F23]">
         <div
           className={`h-full w-full transition-opacity duration-200 ${
-            showYtVideo ? "opacity-100" : "pointer-events-none opacity-0"
+            showYtVideo ? "opacity-100" : "pointer-events-none opacity-[0.01]"
           }`}
         >
           <div ref={handleContainerRef} className="h-full w-full" />
